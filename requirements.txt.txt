@@ -1,0 +1,17 @@
+# Web Server
+fastapi
+uvicorn
+python-multipart
+
+# PDF Processing (Using both for maximum compatibility)
+pdfplumber
+PyPDF2
+
+# Data Science & ML
+pandas
+numpy
+joblib
+scikit-learn==1.3.2
+
+# Path handling
+pathlib
