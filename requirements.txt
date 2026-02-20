@@ -1,13 +1,8 @@
-# Web Server
 fastapi
 uvicorn
 python-multipart
-
-# PDF Processing
 pdfplumber
 PyPDF2
-
-# Data Science & ML
 pandas
 numpy
 joblib
