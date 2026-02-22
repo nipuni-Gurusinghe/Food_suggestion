@@ -10,7 +10,6 @@ from pathlib import Path
 
 app = FastAPI(title="CKD Food Recommendation API")
 
-# Enable CORS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -18,28 +17,33 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Constants
 DATASET_PATH = Path("sri_lankan_ckd_food_dataset_v2.csv")
 MODEL_PATH = Path("ckd_food_model.pkl")
 
-# Load Resources
 try:
     bundle = joblib.load(MODEL_PATH)
+    pipeline = bundle['pipeline']
+    label_enc = bundle['label_encoder']
     df_foods = pd.read_csv(DATASET_PATH)
     print("Resources loaded successfully.")
 except Exception as e:
     print(f"Error loading resources: {e}")
 
+FEATURE_COLS = [
+    'Creatinine', 'Uric Acid', 'Calcium', 'Sodium',
+    'Potassium', 'Chloride', 'Albumin', 'Total Protein'
+]
+
 def extract_labs(text):
     labs = {}
     patterns = {
-        "Creatinine": [r"Creatinine\s*[:\s]*([0-9]+\.?[0-9]*)"],
-        "Uric Acid": [r"Uric Acid\s*[:\s]*([0-9]+\.?[0-9]*)"],
-        "Calcium": [r"Calcium\s*[:\s]*([0-9]+\.?[0-9]*)"],
-        "Sodium": [r"Sodium\s*[:\s]*([0-9]+\.?[0-9]*)"],
-        "Potassium": [r"Potassium\s*[:\s]*([0-9]+\.?[0-9]*)"],
-        "Chloride": [r"Chloride\s*[:\s]*([0-9]+\.?[0-9]*)"],
-        "Albumin": [r"Albumin\s*[:\s]*([0-9]+\.?[0-9]*)"],
+        "Creatinine":    [r"Creatinine\s*[:\s]*([0-9]+\.?[0-9]*)"],
+        "Uric Acid":     [r"Uric Acid\s*[:\s]*([0-9]+\.?[0-9]*)"],
+        "Calcium":       [r"Calcium\s*[:\s]*([0-9]+\.?[0-9]*)"],
+        "Sodium":        [r"Sodium\s*[:\s]*([0-9]+\.?[0-9]*)"],
+        "Potassium":     [r"Potassium\s*[:\s]*([0-9]+\.?[0-9]*)"],
+        "Chloride":      [r"Chloride\s*[:\s]*([0-9]+\.?[0-9]*)"],
+        "Albumin":       [r"Albumin\s*[:\s]*([0-9]+\.?[0-9]*)"],
         "Total Protein": [r"Total Protein\s*[:\s]*([0-9]+\.?[0-9]*)"]
     }
     for key, pats in patterns.items():
@@ -50,26 +54,61 @@ def extract_labs(text):
                 break
     return labs
 
-def get_recommendations(patient_labs, df, top_n=10):
+
+def get_recommendations(patient_labs: dict, df: pd.DataFrame, top_n=10):
     foods = df.copy()
-    feature_cols = ['Creatinine', 'Uric Acid', 'Calcium', 'Sodium', 'Potassium', 'Chloride', 'Albumin', 'Total Protein']
-    
-    # Fill missing lab values with dataset means
-    for col in feature_cols:
+
+    # Step 1: Fill missing patient labs with dataset mean
+    for col in FEATURE_COLS:
         if patient_labs.get(col) is None:
             patient_labs[col] = df[col].mean()
+            print(f"WARNING: {col} missing — filled with mean {patient_labs[col]:.2f}")
 
-    # Simple Scoring Logic (simplified from your script)
-    thresholds = {"Creatinine": 1.5, "Uric Acid": 6.0, "Sodium": 145.0, "Potassium": 5.0}
-    foods['score'] = 0.0
+    # Step 2: Fill missing food nutrient values with column means
+    foods[FEATURE_COLS] = foods[FEATURE_COLS].fillna(foods[FEATURE_COLS].mean())
+
+    # ✅ Step 3: Use ML model to predict suitability for each food row
+    X_foods = foods[FEATURE_COLS]
+    predicted_encoded = pipeline.predict(X_foods)
+    foods['ml_prediction'] = label_enc.inverse_transform(predicted_encoded)
+
+    # ✅ Step 4: Get probability of "Yes" class for ranking
+    proba = pipeline.predict_proba(X_foods)
+    yes_index = list(label_enc.classes_).index("Yes")
+    foods['ml_score'] = proba[:, yes_index]  # confidence that food is CKD-suitable
+
+    # ✅ Step 5: Boost score further based on patient's specific abnormal labs
+    thresholds = {
+        "Creatinine": 1.5,
+        "Uric Acid": 6.0,
+        "Sodium": 145.0,
+        "Potassium": 5.0,
+        "Chloride": 107.0,
+        "Albumin": 3.5,
+        "Total Protein": 6.0
+    }
+
+    foods['bonus_score'] = 0.0
     for lab, val in patient_labs.items():
-        if lab in thresholds and val > thresholds[lab]:
-            foods['score'] += (thresholds[lab] - foods[lab]) / thresholds[lab]
-            
-    foods['suit_yes'] = (foods['SuitableForCKD'] == "Yes").astype(float)
-    foods['score'] += foods['suit_yes'] * 0.5
-    
-    return foods.sort_values(by='score', ascending=False).head(top_n)
+        thr = thresholds.get(lab)
+        if thr is None or val is None:
+            continue
+        if lab in ["Creatinine", "Uric Acid", "Sodium", "Potassium", "Chloride"]:
+            if val > thr:  # Patient has HIGH value → prefer foods LOW in this nutrient
+                foods['bonus_score'] += (thr - foods[lab]) / thr
+        elif lab in ["Albumin", "Total Protein", "Calcium"]:
+            if val < thr:  # Patient has LOW value → prefer foods HIGH in this nutrient
+                foods['bonus_score'] += (foods[lab] - thr) / thr
+
+    # Step 6: Final score = ML confidence + nutrient bonus
+    foods['final_score'] = foods['ml_score'] + (foods['bonus_score'] * 0.3)
+
+    # Step 7: Only return foods the ML model predicts as suitable
+    suitable_foods = foods[foods['ml_prediction'] == "Yes"].copy()
+    result = suitable_foods.sort_values(by='final_score', ascending=False).head(top_n)
+
+    return result
+
 
 @app.post("/recommend")
 async def recommend(file: UploadFile = File(...)):
@@ -83,9 +122,16 @@ async def recommend(file: UploadFile = File(...)):
             text += (page.extract_text() or "") + " "
 
     labs = extract_labs(text)
+
+    if not labs:
+        raise HTTPException(status_code=422, detail="No lab values could be extracted from the PDF.")
+
     recs = get_recommendations(labs, df_foods)
-    
+
     return {
         "extracted_labs": labs,
-        "recommendations": recs[['FoodName', 'Category', 'SuitableForCKD', 'score']].to_dict(orient="records")
+        "recommendations": recs[[
+            'FoodName', 'Category', 'SuitableForCKD',
+            'ml_prediction', 'ml_score', 'final_score'
+        ]].to_dict(orient="records")
     }
